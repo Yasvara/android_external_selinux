@@ -530,6 +530,7 @@ static int selinux_android_restorecon_common(const char* pathname_orig,
 
 	error = 0;
 	while ((ftsent = fts_read(fts)) != NULL) {
+		bool skipped = false;
 		switch (ftsent->fts_info) {
 		case FTS_DC:
 			selinux_log(SELINUX_ERROR,
@@ -538,23 +539,45 @@ static int selinux_android_restorecon_common(const char* pathname_orig,
 			error = -1;
 			goto out;
 		case FTS_DP:
+			if (ftsent->fts_number) {
+				if (ftsent->fts_parent)
+					ftsent->fts_parent->fts_number = 1;
+			} else if (setrestoreconlast && !nochange && ftsent->fts_pointer) {
+				struct dir_hash_node *node = (struct dir_hash_node *)ftsent->fts_pointer;
+				if (setxattr(node->path, RESTORECON_PARTIAL_MATCH_DIGEST, node->digest,
+						SHA1_HASH_SIZE, 0) < 0) {
+					selinux_log(SELINUX_ERROR,
+								"SELinux:  setxattr failed: %s:  %s\n",
+								node->path,
+								strerror(errno));
+				}
+				ftsent->fts_pointer = NULL;
+			}
 			continue;
 		case FTS_DNR:
 			selinux_log(SELINUX_ERROR,
 						"SELinux:  Could not read %s: %s.\n", ftsent->fts_path, strerror(errno));
+			if (ftsent->fts_parent)
+				ftsent->fts_parent->fts_number = 1;
 			fts_set(fts, ftsent, FTS_SKIP);
 			continue;
 		case FTS_NS:
 			selinux_log(SELINUX_ERROR,
 						"SELinux:  Could not stat %s: %s.\n", ftsent->fts_path, strerror(errno));
+			if (ftsent->fts_parent)
+				ftsent->fts_parent->fts_number = 1;
 			fts_set(fts, ftsent, FTS_SKIP);
 			continue;
 		case FTS_ERR:
 			selinux_log(SELINUX_ERROR,
 						"SELinux:  Error on %s: %s.\n", ftsent->fts_path, strerror(errno));
+			if (ftsent->fts_parent)
+				ftsent->fts_parent->fts_number = 1;
 			fts_set(fts, ftsent, FTS_SKIP);
 			continue;
 		case FTS_D:
+			ftsent->fts_number = 0;
+			ftsent->fts_pointer = NULL;
 			if (issys && !selabel_partial_match(fc_sehandle, ftsent->fts_path)) {
 				fts_set(fts, ftsent, FTS_SKIP);
 				continue;
@@ -567,7 +590,7 @@ static int selinux_android_restorecon_common(const char* pathname_orig,
 
 			if (setrestoreconlast) {
 				struct dir_hash_node* new_node = NULL;
-				if (check_context_match_for_dir(ftsent->fts_path, &new_node, force, error)) {
+				if (check_context_match_for_dir(ftsent->fts_path, &new_node, force, 0)) {
 					selinux_log(SELINUX_INFO,
 								"SELinux: Skipping restorecon on directory(%s)\n",
 								ftsent->fts_path);
@@ -575,6 +598,7 @@ static int selinux_android_restorecon_common(const char* pathname_orig,
 					continue;
 				}
 				if (new_node) {
+					ftsent->fts_pointer = new_node;
 					if (!current) {
 						current = new_node;
 						head = current;
@@ -588,34 +612,37 @@ static int selinux_android_restorecon_common(const char* pathname_orig,
 			if (skipce && is_credential_encrypted_path(ftsent->fts_path)) {
 				// Don't label anything below this directory.
 				fts_set(fts, ftsent, FTS_SKIP);
+				skipped = true;
 				// but fall through and make sure we label the directory itself
 			}
 
 			if (!datadata && is_app_data_path(ftsent->fts_path)) {
 				// Don't label anything below this directory.
 				fts_set(fts, ftsent, FTS_SKIP);
+				skipped = true;
 				// but fall through and make sure we label the directory itself
 			}
 			/* fall through */
-		default:
-			error |= restorecon_sb(ftsent->fts_path, ftsent->fts_statp, nochange, verbose, seinfo, uid);
+		default: {
+			int rc = restorecon_sb(ftsent->fts_path, ftsent->fts_statp, nochange, verbose, seinfo, uid);
+			if (rc) {
+				error |= rc;
+				ftsent->fts_number = 1;
+				if (ftsent->fts_parent)
+					ftsent->fts_parent->fts_number = 1;
+			} else if (skipped && setrestoreconlast && !nochange && ftsent->fts_pointer) {
+				struct dir_hash_node *node = (struct dir_hash_node *)ftsent->fts_pointer;
+				if (setxattr(node->path, RESTORECON_PARTIAL_MATCH_DIGEST, node->digest,
+						SHA1_HASH_SIZE, 0) < 0) {
+					selinux_log(SELINUX_ERROR,
+								"SELinux:  setxattr failed: %s:  %s\n",
+								node->path,
+								strerror(errno));
+				}
+				ftsent->fts_pointer = NULL;
+			}
 			break;
 		}
-	}
-
-	// Labeling successful. Write the partial match digests for subdirectories.
-	// TODO: Write the digest upon FTS_DP if no error occurs in its descents.
-	if (setrestoreconlast && !nochange && !error) {
-		current = head;
-		while (current != NULL) {
-			if (setxattr(current->path, RESTORECON_PARTIAL_MATCH_DIGEST, current->digest,
-					SHA1_HASH_SIZE, 0) < 0) {
-				selinux_log(SELINUX_ERROR,
-							"SELinux:  setxattr failed: %s:  %s\n",
-							current->path,
-							strerror(errno));
-			}
-			current = current->next;
 		}
 	}
 
